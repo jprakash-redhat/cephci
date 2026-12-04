@@ -187,7 +187,9 @@ class PrometheusAlerts:
                 )
                 if msg:
                     for alrt in _alert["alerts"]:
-                        if alrt["annotations"]["summary"] == msg:
+                        summary = alrt.get("annotations", {}).get("summary", "")
+                        # Product appends cluster FSID after "... on cluster ".
+                        if summary == msg or summary.startswith(msg):
                             LOG.info(f"[ {alert_name} ] alert message found {msg}")
                             return _alert
                     LOG.warning(f"[ {alert_name} ] msg not found - ( EXPECTED: {msg} )")
@@ -429,7 +431,7 @@ def test_ceph_83610950(ceph_cluster, config):
                 service.delete_nvme_service()
                 rbd_obj.clean_up(pools=[rbd_pool])
             global cleanup
-            cleanup = False
+            cleanup = True
 
     LOG.info(f"CEPH-83610950 - {alert} alert validated successfully.")
 
@@ -830,7 +832,7 @@ def test_CEPH_83616917(ceph_cluster, config):
     ha = HighAvailability(ceph_cluster, config["gw_nodes"], **config)
     ha.gateways = nvme_service.gateways
 
-    # Configure subsystems, --max-namespaces is 10 and we are creating 10 namesapces
+    # Configure subsystems at max-namespaces (product floor is 64) and fill to limit
     configure_gw_entities(nvme_service, rbd_obj=rbd_obj, cluster=ceph_cluster)
 
     # Check for alert
@@ -1372,6 +1374,29 @@ def test_ceph_83617640(ceph_cluster, config):
     LOG.info("CEPH-83617640 - NVMeoFVersionMismatch validated successfully.")
 
 
+def _force_cleanup_nvmeof_services(ceph_cluster, config, rbd_obj):
+    """Best-effort removal of leftover nvmeof orch services and RBD pool."""
+    ceph = Orch(ceph_cluster, **{})
+    gw_group = config.get("gw_group")
+    out, _ = ceph.shell(args=["ceph orch ls nvmeof --format json"])
+    if not out or "No services reported" in out:
+        services = []
+    else:
+        services = json.loads(out)
+    for service in services:
+        service_name = service.get("service_name", "")
+        if "nvmeof" not in service_name:
+            continue
+        if gw_group and not service_name.endswith(f".{gw_group}"):
+            continue
+        LOG.info(f"Force removing leftover NVMeoF service {service_name}")
+        ceph.shell(args=["ceph", "orch", "rm", service_name, "--force"])
+    time.sleep(20)
+    rbd_pool = config.get("rbd_pool")
+    if rbd_obj is not None and rbd_pool:
+        rbd_obj.clean_up(pools=[rbd_pool])
+
+
 testcases = {
     "CEPH-83610948": test_ceph_83610948,
     "CEPH-83610950": test_ceph_83610950,
@@ -1405,6 +1430,9 @@ def run(ceph_cluster: Ceph, **kwargs) -> int:
         int - 0 when the execution is successful else 1 (for failure).
     """
     global cleanup
+    # Reset per-run so a prior test that set cleanup=True cannot skip teardown
+    # when this test fails before its own cleanup path.
+    cleanup = False
     nvme_service = None
     rbd_obj = None
     config = kwargs["config"]
@@ -1433,10 +1461,18 @@ def run(ceph_cluster: Ceph, **kwargs) -> int:
     finally:
         if config.get("cleanup") and not cleanup:
             service_to_clean = nvme_service or config.get("nvme_service")
-            if service_to_clean is not None:
-                try:
+            try:
+                if service_to_clean is not None:
                     teardown(service_to_clean, rbd_obj)
-                except Exception as teardown_err:
-                    LOG.error(f"Teardown in run() finally failed: {teardown_err}")
+                else:
+                    # Deploy may have failed before nvme_service was stored; still
+                    # force-remove leftover nvmeof services for this group/pool.
+                    _force_cleanup_nvmeof_services(ceph_cluster, config, rbd_obj)
+            except Exception as teardown_err:
+                LOG.error(f"Teardown in run() finally failed: {teardown_err}")
+                try:
+                    _force_cleanup_nvmeof_services(ceph_cluster, config, rbd_obj)
+                except Exception as force_err:
+                    LOG.error(f"Force cleanup in run() finally failed: {force_err}")
 
     return 1

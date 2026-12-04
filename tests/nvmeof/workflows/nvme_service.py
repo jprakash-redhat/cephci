@@ -313,6 +313,72 @@ class NVMeService:
             )
             return
 
+    def _remove_daemons_outside_placement(self):
+        """Force-remove nvmeof daemons on hosts outside the intended placement.
+
+        Shrinking placement via ``ceph orch apply`` can leave ``running > size``
+        (e.g. 2/1) indefinitely when leftover daemons are not removed. Clearing
+        those orphans before re-apply keeps scale-down deterministic.
+        """
+        desired_hosts = {node.hostname for node in self.gw_nodes}
+        # Allow rediscovery when scaling an already-deployed group.
+        prior_service_name = self.service_name
+        self.service_name = None
+        self.service_id = None
+        try:
+            self._discover_service_name()
+        except Exception as exc:
+            LOG.debug("No existing nvmeof service to reconcile: %s", exc)
+            self.service_name = prior_service_name
+            return
+        if not self.service_name:
+            self.service_name = prior_service_name
+            return
+
+        orch = Orch(self.ceph_cluster, **{})
+        try:
+            out, _ = orch.shell(
+                args=[
+                    "ceph",
+                    "orch",
+                    "ps",
+                    "--service_name",
+                    self.service_name,
+                    "--format",
+                    "json",
+                ]
+            )
+            daemons = json.loads(out) if out else []
+        except Exception as exc:
+            LOG.warning("Unable to list orch ps for %s: %s", self.service_name, exc)
+            return
+        if not isinstance(daemons, list):
+            return
+
+        for daemon in daemons:
+            hostname = daemon.get("hostname")
+            if not hostname or hostname in desired_hosts:
+                continue
+            daemon_name = daemon.get("daemon_name")
+            if not daemon_name:
+                dtype = daemon.get("daemon_type", "nvmeof")
+                daemon_id = daemon.get("daemon_id")
+                if not daemon_id:
+                    continue
+                daemon_name = f"{dtype}.{daemon_id}"
+            LOG.info(
+                "Removing orphaned nvmeof daemon %s on %s (not in placement %s)",
+                daemon_name,
+                hostname,
+                sorted(desired_hosts),
+            )
+            try:
+                orch.shell(
+                    args=["ceph", "orch", "daemon", "rm", daemon_name, "--force"]
+                )
+            except Exception as exc:
+                LOG.warning("Failed to remove orphaned daemon %s: %s", daemon_name, exc)
+
     def deploy(self):
         """
         Deploy NVMe gateways using orchestrator, then fetch and update daemon and service names for each gateway node.
@@ -323,6 +389,9 @@ class NVMeService:
         check_and_enable_nvmeof_module(
             ceph_cluster=self.ceph_cluster, ceph_version=self.ceph_version
         )
+        # Drop daemons outside the new placement before apply so scale-down
+        # does not hang with running > size.
+        self._remove_daemons_outside_placement()
         deploy_config = self._create_spec_deployment_config()
         if deploy_config:
             test_nvmeof.run(self.ceph_cluster, **deploy_config)

@@ -245,10 +245,10 @@ tests:
         gw_group: gw_group1
         subsystems:
           - nqn: nqn.2016-06.io.spdk:cnode1
-            max_ns: 10
+            max_ns: 64
             serial: 1
             bdevs:
-            - count: 10
+            - count: 64
               size: 5G
             listener_port: 4420
             listeners:
