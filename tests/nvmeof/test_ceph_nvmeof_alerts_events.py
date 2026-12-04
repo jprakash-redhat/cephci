@@ -1379,10 +1379,17 @@ def _force_cleanup_nvmeof_services(ceph_cluster, config, rbd_obj):
     ceph = Orch(ceph_cluster, **{})
     gw_group = config.get("gw_group")
     out, _ = ceph.shell(args=["ceph orch ls nvmeof --format json"])
-    if not out or "No services reported" in out:
+    body = (out or "").strip()
+    if not body or "No services reported" in body:
         services = []
     else:
-        services = json.loads(out)
+        try:
+            services = json.loads(body)
+        except (TypeError, ValueError):
+            LOG.warning("Unable to parse nvmeof orch ls during force cleanup: %r", body[:200])
+            services = []
+    if not isinstance(services, list):
+        services = []
     for service in services:
         service_name = service.get("service_name", "")
         if "nvmeof" not in service_name:

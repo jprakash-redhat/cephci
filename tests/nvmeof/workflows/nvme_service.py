@@ -297,7 +297,17 @@ class NVMeService:
         ceph = Orch(self.ceph_cluster, **{})
         cmd = "ceph orch ls nvmeof --format json"
         out, _ = ceph.shell(args=[cmd])
-        services = json.loads(out)
+        body = (out or "").strip()
+        # Fresh clusters return plain text, not JSON: "No services reported"
+        if not body or "No services reported" in body:
+            return
+        try:
+            services = json.loads(body)
+        except (TypeError, ValueError) as exc:
+            LOG.warning("Unable to parse nvmeof orch ls output: %s (%r)", exc, body[:200])
+            return
+        if not isinstance(services, list):
+            return
         for service in services:
             if "nvmeof" not in service["service_name"]:
                 continue
